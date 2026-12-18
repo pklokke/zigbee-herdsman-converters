@@ -1457,6 +1457,24 @@ function wiserVactSendQueue(endpoint: Zh.Endpoint) {
     globalStore.clearValue(endpoint, "queue");
 }
 
+// The valve reports the setpoint it has, which tells whether it got the one sent to it; a setpoint chosen on the valve arrives as a command
+function wiserVactQueueSetpoint(endpoint: Zh.Endpoint) {
+    globalStore.putValue(endpoint, "setpoint", endpoint.getClusterAttributeValue("hvacThermostat", "occupiedHeatingSetpoint"));
+    wiserVactQueue(endpoint, "setpoint", () =>
+        endpoint.command<"hvacThermostat", "wiserSmartSetSetpoint", SchneiderThermostatCluster>(
+            "hvacThermostat",
+            "wiserSmartSetSetpoint",
+            {
+                operatingmode: 0,
+                zonemode: (endpoint.getClusterAttributeValue("hvacThermostat", "wiserSmartZoneMode") as number) ?? 1,
+                setpoint: endpoint.getClusterAttributeValue("hvacThermostat", "occupiedHeatingSetpoint") as number,
+                reserved: 0xff,
+            },
+            {srcEndpoint: 11, disableDefaultResponse: true, manufacturerCode: Zcl.ManufacturerCode.SCHNEIDER_ELECTRIC},
+        ),
+    );
+}
+
 const tzLocal = {
     lift_duration: {
         key: ["lift_duration"],
@@ -1582,20 +1600,7 @@ const tzLocal = {
             utils.assertEndpoint(entity);
             const converter: Tz.Converter = key === "zone_mode" ? tzLocal.wiser_sed_zone_mode : tzLocal.wiser_sed_occupied_heating_setpoint;
             const result = await converter.convertSet(entity, key, value, meta);
-            // The valve never reads its setpoint, the Wiser controller pushes it with this command
-            wiserVactQueue(entity, "setpoint", () =>
-                entity.command<"hvacThermostat", "wiserSmartSetSetpoint", SchneiderThermostatCluster>(
-                    "hvacThermostat",
-                    "wiserSmartSetSetpoint",
-                    {
-                        operatingmode: 0,
-                        zonemode: (entity.getClusterAttributeValue("hvacThermostat", "wiserSmartZoneMode") as number) ?? 1,
-                        setpoint: entity.getClusterAttributeValue("hvacThermostat", "occupiedHeatingSetpoint") as number,
-                        reserved: 0xff,
-                    },
-                    {srcEndpoint: 11, disableDefaultResponse: true, manufacturerCode: Zcl.ManufacturerCode.SCHNEIDER_ELECTRIC},
-                ),
-            );
+            wiserVactQueueSetpoint(entity);
             return result;
         },
     } satisfies Tz.Converter,
@@ -2088,6 +2093,7 @@ const fzLocal = {
             // This also ensures the next client read of setpoint is in sync with the latest commanded value.
             attribute.occupiedHeatingSetpoint = msg.data.setpoint;
             msg.endpoint.saveClusterAttributeKeyValue("hvacThermostat", attribute);
+            globalStore.clearValue(msg.endpoint, "setpoint");
             result.occupied_heating_setpoint = msg.data.setpoint / 100.0;
             logger.debug(`received wiser setpoint command with value: '${msg.data.setpoint}'`, NS);
             return result;
@@ -2103,6 +2109,14 @@ const fzLocal = {
                 for (const [key, value] of Object.entries(msg.data)) {
                     const name = Zcl.Utils.getClusterAttribute(cluster, Number(key), Zcl.ManufacturerCode.SCHNEIDER_ELECTRIC)?.name;
                     if (name) (msg.data as KeyValueAny)[name] = value;
+                }
+                const setpoint = globalStore.getValue(msg.endpoint, "setpoint");
+                if (msg.data.occupiedHeatingSetpoint === setpoint) {
+                    globalStore.clearValue(msg.endpoint, "setpoint");
+                } else if (setpoint !== undefined && msg.data.occupiedHeatingSetpoint !== undefined) {
+                    msg.data.occupiedHeatingSetpoint = setpoint;
+                    msg.endpoint.saveClusterAttributeKeyValue("hvacThermostat", {occupiedHeatingSetpoint: setpoint});
+                    wiserVactQueueSetpoint(msg.endpoint);
                 }
                 wiserVactSendQueue(msg.endpoint);
             }
