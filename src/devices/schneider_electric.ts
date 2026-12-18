@@ -1582,17 +1582,16 @@ const tzLocal = {
             utils.assertEndpoint(entity);
             const converter: Tz.Converter = key === "zone_mode" ? tzLocal.wiser_sed_zone_mode : tzLocal.wiser_sed_occupied_heating_setpoint;
             const result = await converter.convertSet(entity, key, value, meta);
-            // The valve never reads its setpoint, the Wiser controller pushes it with this command
+            // The valve never reads its setpoint, the Wiser controller pushes it with this command.
+            // Take the values now: the valve's own setpoint report replaces the cached one before the queue is sent.
+            const zonemode = (entity.getClusterAttributeValue("hvacThermostat", "wiserSmartZoneMode") as number) ?? 1;
+            const setpoint = entity.getClusterAttributeValue("hvacThermostat", "occupiedHeatingSetpoint") as number;
+            globalStore.putValue(entity, "queuedSetpoint", setpoint);
             wiserVactQueue(entity, "setpoint", () =>
                 entity.command<"hvacThermostat", "wiserSmartSetSetpoint", SchneiderThermostatCluster>(
                     "hvacThermostat",
                     "wiserSmartSetSetpoint",
-                    {
-                        operatingmode: 0,
-                        zonemode: (entity.getClusterAttributeValue("hvacThermostat", "wiserSmartZoneMode") as number) ?? 1,
-                        setpoint: entity.getClusterAttributeValue("hvacThermostat", "occupiedHeatingSetpoint") as number,
-                        reserved: 0xff,
-                    },
+                    {operatingmode: 0, zonemode, setpoint, reserved: 0xff},
                     {srcEndpoint: 11, disableDefaultResponse: true, manufacturerCode: Zcl.ManufacturerCode.SCHNEIDER_ELECTRIC},
                 ),
             );
@@ -2104,6 +2103,13 @@ const fzLocal = {
                     const name = Zcl.Utils.getClusterAttribute(cluster, Number(key), Zcl.ManufacturerCode.SCHNEIDER_ELECTRIC)?.name;
                     if (name) (msg.data as KeyValueAny)[name] = value;
                 }
+                // A setpoint the valve reports while another one is queued was sent before it got the queued one
+                const queuedSetpoint = globalStore.getValue(msg.endpoint, "queuedSetpoint");
+                if (queuedSetpoint !== undefined && msg.data.occupiedHeatingSetpoint !== undefined) {
+                    msg.data.occupiedHeatingSetpoint = queuedSetpoint;
+                    msg.endpoint.saveClusterAttributeKeyValue("hvacThermostat", {occupiedHeatingSetpoint: queuedSetpoint});
+                }
+                globalStore.clearValue(msg.endpoint, "queuedSetpoint");
                 wiserVactSendQueue(msg.endpoint);
             }
             const result = fz.thermostat.convert(model, msg, publish, options, meta) as KeyValueAny;
